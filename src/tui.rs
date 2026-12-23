@@ -2,7 +2,7 @@
 
 use crate::{
     load, process,
-    queue::{Finished, Queue, Ticket, duration, now},
+    queue::{Finished, Queue, Ticket, day_start, duration, now},
 };
 use ratatui::{
     Frame,
@@ -56,8 +56,10 @@ struct View {
     load: f64,
     /// Running ones first, then the waiting ones in order.
     tickets: Vec<Ticket>,
+    /// Runs finished today.
     history: Vec<Finished>,
-    history_read: Option<SystemTime>,
+    /// Day and file time of `history`.
+    history_read: Option<(u64, Option<SystemTime>)>,
     /// Usual run time per project directory and command.
     usual: HashMap<(String, String), u64>,
     selected: Option<u64>,
@@ -74,9 +76,11 @@ impl View {
         tickets.sort_by_key(|ticket| (ticket.started_at.is_none(), ticket.seq));
         self.tickets = tickets;
         let modified = fs::metadata(queue.history_path()).and_then(|meta| meta.modified()).ok();
-        if modified != self.history_read {
-            self.history_read = modified;
-            self.set_history(queue.history());
+        let today = day_start(self.now);
+        let read = Some((today, modified));
+        if read != self.history_read {
+            self.history_read = read;
+            self.set_history(queue.history(today));
         }
         let gone = |seq: &u64| !self.tickets.iter().any(|ticket| ticket.seq == *seq);
         if self.selected.as_ref().is_none_or(gone) {
@@ -326,9 +330,9 @@ impl View {
         if area.height < 3 {
             return;
         }
-        let block = panel("最近完成", None).padding(Padding::horizontal(1));
+        let block = panel("今日完成", None).padding(Padding::horizontal(1));
         if self.history.is_empty() {
-            frame.render_widget(Paragraph::new(Line::styled("还没有记录", FAINT)).centered().block(block), area);
+            frame.render_widget(Paragraph::new(Line::styled("今天还没有记录", FAINT)).centered().block(block), area);
             return;
         }
         let wide = area.width >= WIDE;
@@ -436,8 +440,7 @@ fn ago(now: u64, then: u64) -> String {
     match now.saturating_sub(then) / 60_000 {
         0 => "刚刚".into(),
         minutes @ 1..60 => format!("{minutes} 分钟前"),
-        minutes @ 60..1440 => format!("{} 小时前", minutes / 60),
-        minutes => format!("{} 天前", minutes / 1440),
+        minutes => format!("{} 小时前", minutes / 60),
     }
 }
 

@@ -17,11 +17,8 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-const HISTORY_BYTES: u64 = 256 * 1024;
-const HISTORY_KEEP: usize = 300;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Ticket {
@@ -165,30 +162,27 @@ impl Queue {
         Ok(place)
     }
 
-    /// Finished runs, oldest first.
-    pub fn history(&self) -> Vec<Finished> {
+    /// Runs finished since `since`, oldest first.
+    pub fn history(&self, since: u64) -> Vec<Finished> {
         let text = fs::read_to_string(self.history_path()).unwrap_or_default();
-        text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|run: &Finished| run.ended_at >= since)
+            .collect()
     }
 
     pub fn history_path(&self) -> PathBuf {
         self.dir.join("history.jsonl")
     }
 
+    /// The first run recorded on a day drops those of the days before.
     fn record(&self, finished: &Finished) -> io::Result<()> {
         let _guard = self.guard()?;
         let path = self.history_path();
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(format!("{}\n", serde_json::to_string(finished)?).as_bytes())?;
-        if file.metadata()?.len() > HISTORY_BYTES {
-            let text = fs::read_to_string(&path)?;
-            let lines: Vec<&str> = text.lines().collect();
-            let kept = lines[lines.len().saturating_sub(HISTORY_KEEP)..].join("\n");
-            let new = path.with_extension("new");
-            fs::write(&new, kept + "\n")?;
-            fs::rename(new, path)?;
-        }
-        Ok(())
+        let today = UNIX_EPOCH + Duration::from_millis(day_start(now()));
+        let stale = fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|time| time < today);
+        let mut file = OpenOptions::new().create(true).write(true).append(!stale).truncate(stale).open(path)?;
+        file.write_all(format!("{}\n", serde_json::to_string(finished)?).as_bytes())
     }
 }
 
@@ -245,11 +239,67 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
 }
 
+/// Local midnight at or before `millis`.
+pub fn day_start(millis: u64) -> u64 {
+    let seconds = (millis / 1000) as libc::time_t;
+    // SAFETY: all zeroes is a valid `tm`, and both pointers are valid for the calls.
+    let midnight = unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut time);
+        (time.tm_hour, time.tm_min, time.tm_sec) = (0, 0, 0);
+        // The clocks may have changed since midnight.
+        time.tm_isdst = -1;
+        libc::mktime(&mut time)
+    };
+    midnight as u64 * 1000
+}
+
 pub fn duration(millis: u64) -> String {
     let seconds = millis / 1000;
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
         _ => format!("{}h{:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finished(seq: u64, ended_at: u64) -> Finished {
+        let ticket = Ticket {
+            seq,
+            pid: 1,
+            command: "cargo build".into(),
+            cwd: "/code".into(),
+            project: "code".into(),
+            target: "/code/target".into(),
+            session: None,
+            queued_at: ended_at,
+            grant: None,
+            started_at: Some(ended_at),
+            child: None,
+        };
+        Finished { ticket, ended_at, code: Some(0) }
+    }
+
+    #[test]
+    fn only_runs_of_today_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue { dir: dir.path().into() };
+        let today = day_start(now());
+        let shown = || queue.history(today).iter().map(|run| run.ticket.seq).collect::<Vec<_>>();
+
+        queue.record(&finished(1, today - 1)).unwrap();
+        queue.record(&finished(2, today)).unwrap();
+        queue.record(&finished(3, today)).unwrap();
+        assert_eq!(shown(), [2, 3]);
+
+        let file = File::options().write(true).open(queue.history_path()).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(today - 1)).unwrap();
+        queue.record(&finished(4, today)).unwrap();
+        assert_eq!(shown(), [4]);
+        assert_eq!(fs::read_to_string(queue.history_path()).unwrap().lines().count(), 1);
     }
 }
