@@ -1,20 +1,23 @@
-//! A first-come first-served queue made of files.
+//! A queue made of files.
 //!
 //! Every invocation owns `tickets/<seq>` and keeps it `flock`ed for as long as it lives, so the
-//! kernel ends its turn however it dies. A waiter blocks on the lock of the ticket right before
-//! its own: no daemon and no polling. Numbers are handed out, and dead tickets removed, only
-//! under the `seq` lock; a ticket is locked before that lock is released, so every ticket with a
-//! lower number is known to be either locked or dead.
+//! kernel ends its turn however it dies. There is no daemon: each waiter regularly checks whether
+//! it is its turn, because no lock tells when the machine has room. Numbers are handed out, dead
+//! tickets removed, and runs admitted and started only under the `seq` lock, so whoever holds it
+//! sees every ticket complete and no two waiters take the same room.
 
-use crate::process;
+use crate::{
+    admission::{self, Grant},
+    load::Load,
+    process,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const HISTORY_BYTES: u64 = 256 * 1024;
@@ -28,11 +31,23 @@ pub struct Ticket {
     pub command: String,
     pub cwd: PathBuf,
     pub project: String,
+    /// Target directory. Runs that share one take turns.
+    #[serde(default)]
+    pub target: PathBuf,
     /// omp session that asked, if any.
     pub session: Option<String>,
     pub queued_at: u64,
+    /// Set when its turn comes, right before cargo starts.
+    pub grant: Option<Grant>,
     pub started_at: Option<u64>,
     pub child: Option<Child>,
+}
+
+impl Ticket {
+    /// Whether its turn has come. Tickets of older versions have no grant.
+    pub fn admitted(&self) -> bool {
+        self.grant.is_some() || self.started_at.is_some()
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -54,14 +69,6 @@ impl Finished {
     pub fn ran(&self) -> u64 {
         self.ended_at.saturating_sub(self.ticket.started_at.unwrap_or(self.ended_at))
     }
-}
-
-#[derive(PartialEq)]
-enum Owner {
-    Alive,
-    /// The shim was killed, but the cargo it started is still running.
-    Orphan,
-    Dead,
 }
 
 pub struct Queue {
@@ -110,39 +117,38 @@ impl Queue {
         Ok(all)
     }
 
-    fn owner(&self, seq: u64) -> io::Result<Owner> {
+    /// Whether this ticket still holds or waits for its turn.
+    pub fn is_live(&self, seq: u64) -> io::Result<bool> {
         let file = match File::open(self.path(seq)) {
             Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Owner::Dead),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
         match file.try_lock_shared() {
-            Err(TryLockError::WouldBlock) => return Ok(Owner::Alive),
+            Err(TryLockError::WouldBlock) => return Ok(true),
             Err(TryLockError::Error(error)) => return Err(error),
             Ok(()) => {}
         }
+        // The shim is gone, but the cargo it started may still be running.
         let child = read::<Ticket>(&self.path(seq)).and_then(|ticket| ticket.child);
-        Ok(match child {
-            Some(child) if process::started(child.pid).as_ref() == Some(&child.started) => Owner::Orphan,
-            _ => Owner::Dead,
-        })
-    }
-
-    /// Whether this ticket still holds or waits for its turn.
-    pub fn is_live(&self, seq: u64) -> bool {
-        self.owner(seq).is_ok_and(|owner| owner != Owner::Dead)
+        Ok(child.is_some_and(|child| process::started(child.pid).as_ref() == Some(&child.started)))
     }
 
     /// Everything running or waiting, in order.
     pub fn tickets(&self) -> io::Result<Vec<Ticket>> {
-        let live = self.sequence()?.into_iter().filter(|&seq| self.is_live(seq));
-        Ok(live.filter_map(|seq| read(&self.path(seq))).collect())
+        let mut tickets = Vec::new();
+        for seq in self.sequence()? {
+            if self.is_live(seq)? {
+                tickets.extend(read(&self.path(seq)));
+            }
+        }
+        Ok(tickets)
     }
 
     pub fn enter(&self, mut ticket: Ticket) -> io::Result<Place<'_>> {
         let mut guard = self.guard()?;
         for seq in self.sequence()? {
-            if self.owner(seq)? == Owner::Dead {
+            if !self.is_live(seq)? {
                 remove(&self.path(seq))?;
             }
         }
@@ -157,17 +163,6 @@ impl Queue {
         let mut place = Place { queue: self, file, ticket };
         place.save()?;
         Ok(place)
-    }
-
-    /// The live ticket right before `seq`.
-    fn before(&self, seq: u64) -> io::Result<Option<(u64, Owner)>> {
-        for other in self.sequence()?.into_iter().rev().filter(|&other| other < seq) {
-            match self.owner(other)? {
-                Owner::Dead => {}
-                owner => return Ok(Some((other, owner))),
-            }
-        }
-        Ok(None)
     }
 
     /// Finished runs, oldest first.
@@ -202,24 +197,21 @@ impl Place<'_> {
         rewrite(&mut self.file, &serde_json::to_vec(&self.ticket)?)
     }
 
-    pub fn wait(&self) -> io::Result<()> {
-        while let Some((seq, owner)) = self.queue.before(self.ticket.seq)? {
-            if owner == Owner::Orphan {
-                thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            match File::open(self.queue.path(seq)) {
-                Ok(file) => file.lock_shared()?,
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+    /// Takes the turn if it has come. Returns whether it has.
+    pub fn admit(&mut self, load: &Load) -> io::Result<bool> {
+        let _guard = self.queue.guard()?;
+        self.ticket.grant = admission::decide(&self.queue.tickets()?, self.ticket.seq, now(), load);
+        if self.ticket.grant.is_none() {
+            return Ok(false);
         }
-        Ok(())
+        self.save()?;
+        Ok(true)
     }
 
     pub fn start(&mut self, child: u32) -> io::Result<()> {
         self.ticket.started_at = Some(now());
         self.ticket.child = process::started(child).map(|started| Child { pid: child, started });
+        let _guard = self.queue.guard()?;
         self.save()
     }
 

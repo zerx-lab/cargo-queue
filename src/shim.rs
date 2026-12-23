@@ -2,13 +2,16 @@
 
 use crate::{
     args::{self, Plan},
-    limits, process,
-    queue::{self, Queue, Ticket},
+    limits,
+    load::{self, Meter},
+    process,
+    queue::{self, Place, Queue, Ticket},
 };
 use std::{
     env,
     ffi::OsString,
     fs::{self, File},
+    io,
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::{fs::PermissionsExt, process::CommandExt, process::ExitStatusExt},
@@ -17,10 +20,14 @@ use std::{
     process::{Command, ExitCode, ExitStatus},
     sync::Mutex,
     thread,
+    time::Duration,
 };
 
 /// Number of the ticket an enclosing cargo runs under.
 const HELD: &str = "CARGOQ_HELD";
+
+/// How often a waiting run checks whether its turn has come.
+const POLL: Duration = Duration::from_millis(200);
 
 /// Held while the run's processes are being ended. The turn isn't over before they are gone.
 static ENDING: Mutex<()> = Mutex::new(());
@@ -40,7 +47,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
             if !outcome.success() {
                 return outcome.into();
             }
-            limits::apply(&mut direct, &args);
+            limits::apply(&mut direct, &args, limits::full(load::cores()));
         }
     }
     let error = direct.exec();
@@ -79,32 +86,19 @@ impl From<Outcome> for ExitCode {
 fn queued(real: &Path, args: &[OsString]) -> Outcome {
     let mut command = Command::new(real);
     command.args(args);
-    limits::apply(&mut command, args);
 
     let place = Queue::open().and_then(|queue| {
         // A cargo started by the running cargo must not wait for it. A number whose ticket is
         // gone was inherited by something that outlived its cargo, and means nothing.
         let held = env::var(HELD).ok().and_then(|seq| seq.parse().ok());
-        if held.is_some_and(|seq| queue.is_live(seq)) {
+        if let Some(seq) = held
+            && queue.is_live(seq)?
+        {
             return Ok(None);
         }
         let queue: &'static Queue = Box::leak(Box::new(queue));
-        let place = queue.enter(ticket(args))?;
-        let mut ahead = queue.tickets()?;
-        ahead.retain(|other| other.seq < place.ticket.seq);
-        if let Some(first) = ahead.first() {
-            eprintln!(
-                "cargoq: 排队中，前面 {} 个，当前 {}: {}。轮到后自动开始，不要重试",
-                ahead.len(),
-                first.project,
-                first.command
-            );
-        }
-        place.wait()?;
-        let waited = queue::now().saturating_sub(place.ticket.queued_at);
-        if !ahead.is_empty() {
-            eprintln!("cargoq: 等待 {} 后开始", queue::duration(waited));
-        }
+        let mut place = queue.enter(ticket(args))?;
+        wait(queue, &mut place)?;
         Ok(Some(place))
     });
     let mut place = place.unwrap_or_else(|error| {
@@ -115,6 +109,9 @@ fn queued(real: &Path, args: &[OsString]) -> Outcome {
     if let Some(place) = &place {
         command.env(HELD, place.ticket.seq.to_string());
     }
+    let grant = place.as_ref().and_then(|place| place.ticket.grant.as_ref());
+    let jobs = grant.map_or_else(|| limits::full(load::cores()), |grant| grant.jobs);
+    limits::apply(&mut command, args, jobs);
     let signals = Signals::block();
     // SAFETY: the hook only calls async-signal-safe functions.
     unsafe {
@@ -152,6 +149,32 @@ fn queued(real: &Path, args: &[OsString]) -> Outcome {
     Outcome::of(status)
 }
 
+fn wait(queue: &Queue, place: &mut Place) -> io::Result<()> {
+    let mut meter = Meter::new();
+    let mut announced = false;
+    while !place.admit(&meter.sample())? {
+        if !announced {
+            let mut ahead = queue.tickets()?;
+            ahead.retain(|other| other.seq < place.ticket.seq);
+            if let Some(first) = ahead.first() {
+                announced = true;
+                eprintln!(
+                    "cargoq: 排队中，前面 {} 个，当前 {}: {}。机器有余量时自动开始，不要重试",
+                    ahead.len(),
+                    first.project,
+                    first.command
+                );
+            }
+        }
+        thread::sleep(POLL);
+    }
+    if announced {
+        let waited = queue::now().saturating_sub(place.ticket.queued_at);
+        eprintln!("cargoq: 等待 {} 后开始", queue::duration(waited));
+    }
+    Ok(())
+}
+
 fn ticket(args: &[OsString]) -> Ticket {
     let cwd = env::current_dir().unwrap_or_default();
     let start = limits::manifest_dir(args).unwrap_or_else(|| cwd.clone());
@@ -166,9 +189,11 @@ fn ticket(args: &[OsString]) -> Ticket {
         pid: std::process::id(),
         command,
         project: root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned(),
+        target: limits::target_dir(args, &cwd, &start),
         cwd,
         session: env::var("PI_SESSION_ID").ok(),
         queued_at: queue::now(),
+        grant: None,
         started_at: None,
         child: None,
     }

@@ -1,8 +1,10 @@
-//! One binary, two names. Called as `cargo` it queues heavy subcommands machine-wide and then
-//! runs the real cargo; called as `cargoq` it shows that queue.
+//! One binary, two names. Called as `cargo` it queues heavy subcommands machine-wide until the
+//! machine has room and then runs the real cargo; called as `cargoq` it shows that queue.
 
+mod admission;
 mod args;
 mod limits;
+mod load;
 mod process;
 mod queue;
 mod shim;

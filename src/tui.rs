@@ -1,7 +1,7 @@
 //! Live view of the queue. Uses the terminal's own palette, so it follows light and dark themes.
 
 use crate::{
-    process,
+    load, process,
     queue::{Finished, Queue, Ticket, duration, now},
 };
 use ratatui::{
@@ -136,7 +136,7 @@ impl View {
 
     fn cancel(&self, seq: u64, queue: &Queue) {
         let Some(ticket) = self.tickets.iter().find(|ticket| ticket.seq == seq) else { return };
-        if !queue.is_live(seq) {
+        if !queue.is_live(seq).unwrap_or(false) {
             return;
         }
         match &ticket.child {
@@ -187,7 +187,7 @@ impl View {
         title.extend(count("○", waiting, "等待", Color::Yellow));
         frame.render_widget(Line::from(title), area);
 
-        let cores = thread::available_parallelism().map_or(1, usize::from);
+        let cores = load::cores();
         let color = match self.load / cores as f64 {
             load if load > 1.5 => Color::Red,
             load if load > 1.0 => Color::Yellow,
@@ -229,7 +229,8 @@ impl View {
             Line::from(vec![self.marker(ticket), spin.green(), " ".into(), ticket.project.as_str().bold()]),
             rows[0],
         );
-        let origin = Line::styled(format!("{} · pid {}", origin(ticket), ticket.pid), FAINT);
+        let jobs = ticket.grant.as_ref().map_or(String::new(), |grant| format!("并行 {} · ", grant.jobs));
+        let origin = Line::styled(format!("{jobs}{} · pid {}", origin(ticket), ticket.pid), FAINT);
         frame.render_widget(origin.alignment(Alignment::Right), rows[0]);
 
         let width = rows[1].width.saturating_sub(4) as usize;
@@ -272,19 +273,32 @@ impl View {
     }
 
     fn draw_waiting(&self, frame: &mut Frame, area: Rect, running: &[Ticket], waiting: &[Ticket]) {
-        // How long until each one's turn, as far as every run before it has a usual time.
-        let mut until = running.iter().try_fold(0, |sum, ticket| {
-            let elapsed = self.now.saturating_sub(ticket.started_at?);
-            Some(sum + self.usual(ticket)?.saturating_sub(elapsed))
-        });
+        // How long until each one's turn, as far as every run before it has a usual time. Assumes
+        // that as many go on running side by side as now.
+        let mut lanes: Option<Vec<u64>> = running
+            .iter()
+            .map(|ticket| {
+                let elapsed = self.now.saturating_sub(ticket.started_at?);
+                Some(self.usual(ticket)?.saturating_sub(elapsed))
+            })
+            .collect();
+        if running.is_empty() {
+            lanes = Some(vec![0]);
+        }
         let wide = area.width >= WIDE;
         let shown = area.height.saturating_sub(2) as usize;
         let selected = waiting.iter().position(|ticket| Some(ticket.seq) == self.selected);
         let skip = selected.map_or(0, |at| (at + 1).saturating_sub(shown));
         let mut rows = Vec::new();
         for (index, ticket) in waiting.iter().enumerate() {
-            let start = until.map_or("—".into(), |time| format!("约 {}后", duration(time)));
-            until = until.zip(self.usual(ticket)).map(|(sum, time)| sum + time);
+            let mut start = String::from("—");
+            if let Some(lane) = lanes.as_mut().and_then(|lanes| lanes.iter_mut().min()) {
+                start = format!("约 {}后", duration(*lane));
+                match self.usual(ticket) {
+                    Some(time) => *lane += time,
+                    None => lanes = None,
+                }
+            }
             let mut cells = vec![
                 Cell::from(Line::from(vec![self.marker(ticket), Span::styled(format!("{:>2}", index + 1), Color::Yellow)])),
                 Cell::from(ticket.project.as_str().bold()),
@@ -439,8 +453,10 @@ mod tests {
             command: command.into(),
             cwd: format!("/code/{project}").into(),
             project: project.into(),
+            target: format!("/code/{project}/target").into(),
             session: (seq % 2 == 0).then(|| "01a2a04a-3e36-7172-969f-fad3d348e7ad".into()),
             queued_at: queued,
+            grant: None,
             started_at: started,
             child: None,
         }
@@ -495,6 +511,17 @@ mod tests {
         assert!(line("cargo build  ").contains("约 1m30s后"));
         assert!(line("--workspace").contains("约 2m30s后"));
         assert!(line("cargo clippy  ").contains("—"));
+    }
+
+    #[test]
+    fn waiting_time_follows_the_run_that_ends_first() {
+        let mut view = busy();
+        let started = Some(view.now - 50_000);
+        view.tickets.insert(1, ticket(11, "Sims", "cargo build", view.now - 50_000, started));
+        let text = screen(&view, 100, 28);
+        let line = |needle: &str| text.lines().find(|line| line.contains(needle)).unwrap().to_owned();
+        assert!(line("已等 25s").contains("约 10s后"));
+        assert!(line("--workspace").contains("约 1m10s后"));
     }
 
     #[test]
