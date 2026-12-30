@@ -48,6 +48,8 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
                 return outcome.into();
             }
             limits::apply(&mut direct, &args, limits::full(load::cores()));
+            // The mask from the build survives exec: the program could not be stopped.
+            unblock_signals();
         }
     }
     let error = direct.exec();

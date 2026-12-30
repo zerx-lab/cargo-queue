@@ -156,6 +156,18 @@ fn light_commands_and_started_programs_do_not_hold_the_queue() {
 }
 
 #[test]
+fn a_started_program_can_be_stopped() {
+    let machine = Machine::new();
+    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM] {
+        let name = format!("signal{sig}");
+        let mut program = machine.cargo(&name, "run", "[ $1 = build ] || exec sleep 10").spawn().unwrap();
+        machine.until_logged(&format!("+{name} run"));
+        signal(program.id(), sig);
+        assert_eq!(program.wait().unwrap().signal(), Some(sig));
+    }
+}
+
+#[test]
 fn a_failed_build_is_not_run() {
     let machine = Machine::new();
     assert_eq!(machine.cargo("a", "run", "(exit 101)").status().unwrap().code(), Some(101));
